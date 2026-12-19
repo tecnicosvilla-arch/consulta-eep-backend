@@ -5,6 +5,7 @@ const cheerio = require('cheerio');
 const pdfParse = require('pdf-parse/lib/pdf-parse.js');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const app = express();
 app.use(cors());
@@ -90,6 +91,74 @@ async function processQueue() {
 const APEX_BASE = 'https://appthunder.conoracle.com/ords';
 const LOGIN_PAGE_URL = process.env.PORTAL_LOGIN_URL || `${APEX_BASE}/r/enerputu/facturas-eep/login`;
 const HOME_PAGE_URL_BASE = `${APEX_BASE}/r/enerputu/facturas-eep/home`;
+
+// ---------- CACHÉ Y SESIÓN COMPARTIDA ----------
+// Reutiliza la sesión del portal entre consultas para no hacer login cada vez,
+// y guarda búsquedas, consumo de facturas y resultados recientes en memoria.
+const SESION_TTL_MS = 15 * 60 * 1000;
+const CACHE_BUSQUEDA_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_CONSUMO_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_RESULTADO_TTL_MS = 2 * 60 * 1000;
+const MAX_CACHE = 500;
+
+let sesion = null; // { jar, state, huella, creadaEn }
+const cacheBusqueda = new Map(); // niu -> { valor, guardadoEn }
+const cacheConsumo = new Map(); // numero de factura -> { valor, guardadoEn }
+const cacheResultado = new Map(); // niu -> { respuesta, guardadoEn }
+
+// Solo una petición al portal a la vez: la sesión y su estado cambian en cada llamada.
+let cadenaPortal = Promise.resolve();
+function enPortal(tarea) {
+  const turno = cadenaPortal.then(tarea, tarea);
+  cadenaPortal = turno.catch(() => {});
+  return turno;
+}
+
+function huellaCredenciales(cred) {
+  return crypto.createHash('sha256').update(`${cred.usuario}\n${cred.clave}`).digest('hex');
+}
+
+function guardarEnCache(mapa, clave, valor) {
+  if (mapa.size >= MAX_CACHE) mapa.delete(mapa.keys().next().value);
+  mapa.set(clave, { valor, guardadoEn: Date.now() });
+}
+
+function leerCache(mapa, clave, ttl) {
+  const x = mapa.get(clave);
+  return x && Date.now() - x.guardadoEn < ttl ? x.valor : null;
+}
+
+// Devuelve la sesión abierta o hace login si no hay o si venció.
+async function obtenerSesion(cred) {
+  const huella = huellaCredenciales(cred);
+  if (sesion && sesion.huella === huella && Date.now() - sesion.creadaEn < SESION_TTL_MS) return sesion;
+  sesion = null;
+  const jar = new CookieJar();
+  try {
+    const state = await httpLogin(jar, cred);
+    sesion = { jar, state, huella, creadaEn: Date.now() };
+    return sesion;
+  } catch (e) {
+    e.esLogin = true;
+    throw e;
+  }
+}
+
+async function buscarNiu(jar, state, niu) {
+  const enCache = leerCache(cacheBusqueda, niu, CACHE_BUSQUEDA_TTL_MS);
+  if (enCache) return enCache;
+  const valor = await httpSearchNiu(jar, state, niu);
+  if (valor) guardarEnCache(cacheBusqueda, niu, valor);
+  return valor;
+}
+
+async function consumoDeFacturaCache(clave, jar, pdfUrl) {
+  const enCache = leerCache(cacheConsumo, clave, CACHE_CONSUMO_TTL_MS);
+  if (enCache) return enCache;
+  const valor = await consumoDeFactura(jar, pdfUrl);
+  if (valor) guardarEnCache(cacheConsumo, clave, valor);
+  return valor;
+}
 
 // ---------- Minimal cookie jar (Node's fetch has no built-in cookie jar) ----------
 class CookieJar {
@@ -261,8 +330,18 @@ async function httpSearchNiu(jar, state, niu) {
     body: body.toString(),
   }, jar);
 
-  const json = await res.json();
-  const values = json?.regions?.[0]?.fetchedData?.values || [];
+  if (!res.ok) {
+    const e = new Error(`El portal respondió ${res.status} en la búsqueda`);
+    e.sesionVencida = res.status === 400 || res.status === 401 || res.status === 403;
+    throw e;
+  }
+  const json = await res.json().catch(() => null);
+  if (!json || !json.regions) {
+    const e = new Error('El portal no devolvió resultados (sesión vencida)');
+    e.sesionVencida = true;
+    throw e;
+  }
+  const values = json.regions[0]?.fetchedData?.values || [];
   const match = values.find(([display]) => display && display.includes(`(${niu})`));
   return match ? { internalId: match[1], display: match[0] } : null;
 }
@@ -418,12 +497,18 @@ function parseFechaPago(fechaStr) {
 }
 
 async function checkNiuHttp(jar, state, niu) {
-  const found = await httpSearchNiu(jar, state, niu);
+  const found = await buscarNiu(jar, state, niu);
   if (!found) {
     return { encontrado: false, empty: true, seleccionMostrada: 'NO ENCONTRADO en la búsqueda', state };
   }
   const html = await httpConsultar(jar, state, found.internalId);
   const newState = parsePageState(html);
+  // Si el portal devuelve la página de login, la sesión guardada ya no sirve.
+  if (newState.appUser === 'nobody' || /P9999_USERNAME/.test(html)) {
+    const e = new Error('La sesión del portal venció');
+    e.sesionVencida = true;
+    throw e;
+  }
   const pago = extractPagoInfo(html);
   const facturas = extractFacturas(html);
   return { encontrado: true, seleccionMostrada: found.display, facturas, ...pago, state: newState.ajaxIdentifier ? newState : state };
@@ -454,22 +539,32 @@ async function runScanJob(job, targetNius) {
     return;
   }
 
-  const jar = new CookieJar();
-  let state;
-  try {
-    state = await httpLogin(jar, cred);
-  } catch (e) {
-    job.error = 'No se pudo iniciar sesión: ' + e.message;
-    return;
-  }
-
   const now = new Date();
 
   for (const item of targetNius) {
     if (job.cancelado) break;
     try {
-      const r = await checkNiuHttp(jar, state, item.niu);
-      state = r.state;
+      // Reutiliza la sesión abierta; si el portal la rechaza, hace login una vez y reintenta.
+      const r = await enPortal(async () => {
+        for (let intento = 0; intento < 2; intento++) {
+          const s = await obtenerSesion(cred);
+          try {
+            const res = await checkNiuHttp(s.jar, s.state, item.niu);
+            if (res.state) s.state = res.state;
+            if (job.incluirConsumo && res.facturas && res.facturas.length > 0) {
+              const ultima = res.facturas.reduce((a, b) => (Number(b.numero) > Number(a.numero) ? b : a));
+              if (ultima.pdfUrl) res.pdf = await consumoDeFacturaCache(ultima.numero || ultima.pdfUrl, s.jar, ultima.pdfUrl);
+            }
+            return res;
+          } catch (e) {
+            if (e.sesionVencida && intento === 0) {
+              sesion = null;
+              continue;
+            }
+            throw e;
+          }
+        }
+      });
       const fecha = r.fechaPago ? parseFechaPago(r.fechaPago) : null;
       const pagado = !!(
         fecha &&
@@ -481,13 +576,7 @@ async function runScanJob(job, targetNius) {
       let consumoKwh = null;
       let lecturaActual = null;
       let lecturaAnterior = null;
-      if (job.incluirConsumo && r.facturas && r.facturas.length > 0) {
-        const ultima = r.facturas.reduce((a, b) => (Number(b.numero) > Number(a.numero) ? b : a));
-        if (ultima.pdfUrl) {
-          const pdf = await consumoDeFactura(jar, ultima.pdfUrl);
-          if (pdf) ({ consumoKwh, lecturaActual, lecturaAnterior } = pdf);
-        }
-      }
+      if (r.pdf) ({ consumoKwh, lecturaActual, lecturaAnterior } = r.pdf);
       job.results.push({
         niu: item.niu,
         nombre: item.nombre,
@@ -508,6 +597,10 @@ async function runScanJob(job, targetNius) {
         diagnostico_seleccion: r.seleccionMostrada || null,
       });
     } catch (e) {
+      if (e.esLogin) {
+        job.error = 'No se pudo iniciar sesión: ' + e.message;
+        return;
+      }
       job.results.push({
         niu: item.niu,
         nombre: item.nombre,
@@ -550,6 +643,9 @@ app.post('/api/scan/start', (req, res) => {
 app.post('/api/consulta', async (req, res) => {
   const { niu, credenciales } = req.body || {};
   if (!niu) return res.status(400).json({ ok: false, message: 'Se requiere el NIU' });
+  const claveCache = String(niu);
+  const enCache = leerCache(cacheResultado, claveCache, CACHE_RESULTADO_TTL_MS);
+  if (enCache) return res.json(enCache);
   const job = { credenciales, incluirConsumo: true, results: [], progress: 0, error: null };
   try {
     await runScanJob(job, [{ niu: String(niu) }]);
@@ -561,7 +657,7 @@ app.post('/api/consulta', async (req, res) => {
   if (!r || String(r.ultimoPago || '').startsWith('ERROR:')) {
     return res.json({ ok: false, message: r ? r.ultimoPago : 'No se pudo consultar' });
   }
-  res.json({
+  const respuesta = {
     ok: true,
     ultimoPago: r.ultimoPago,
     alDia: r.pagado,
@@ -572,7 +668,10 @@ app.post('/api/consulta', async (req, res) => {
     lecturaActual: r.lecturaActual ?? null,
     lecturaAnterior: r.lecturaAnterior ?? null,
     facturasPendientes: r.facturasPendientes,
-  });});
+  };
+  guardarEnCache(cacheResultado, claveCache, respuesta);
+  res.json(respuesta);
+});
 
 app.get('/api/scan/status/:jobId', (req, res) => {
   const job = jobs[req.params.jobId];
