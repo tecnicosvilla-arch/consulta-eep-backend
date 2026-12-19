@@ -371,7 +371,8 @@ function facturasPendientes(facturas, numeroFacturaPagada) {
   return facturas.filter((f) => Number(f.numero) > pagada);
 }
 // Descarga el PDF de una factura (con la sesión ya abierta) y saca el consumo del mes en kWh,
-// que aparece en la línea "VR. Consumo de Energía (19kWh x $937.46/kWh)". Devuelve null si no se puede leer.
+// que aparece en la línea "VR. Consumo de Energía (19kWh x $937.46/kWh)", y las lecturas del medidor
+// ("Lectura Actual" y "Lectura anterior"). Devuelve null si no se puede leer.
 async function consumoDeFactura(jar, pdfUrl) {
   try {
     let res = await httpRequest(pdfUrl, { method: 'GET', headers: { 'sec-fetch-dest': 'iframe', 'sec-fetch-mode': 'navigate' } }, jar);
@@ -391,8 +392,15 @@ async function consumoDeFactura(jar, pdfUrl) {
       if (!/pdf/i.test(tipo)) return null;
     }
     const { text } = await pdfParse(Buffer.from(await res.arrayBuffer()));
-    const m = text.match(/Consumo de Energ\S*\s*\(\s*(\d+(?:[.,]\d+)?)\s*kWh/i);
-    return m ? Number(m[1].replace(',', '.')) : null;
+    const numero = (re) => {
+      const x = text.match(re);
+      return x ? Number(x[1].replace(',', '.')) : null;
+    };
+    return {
+      consumoKwh: numero(/Consumo de Energ\S*\s*\(\s*(\d+(?:[.,]\d+)?)\s*kWh/i),
+      lecturaActual: numero(/Lectura\s*Actual[\s:]*(\d+(?:[.,]\d+)?)/i),
+      lecturaAnterior: numero(/Lectura\s*anterior[\s:]*(\d+(?:[.,]\d+)?)/i),
+    };
   } catch (e) {
     console.error('No se pudo leer el consumo del PDF:', e.message);
     return null;
@@ -471,15 +479,22 @@ async function runScanJob(job, targetNius) {
         r.estadoPago.toLowerCase().includes('aplicado')
       );
       let consumoKwh = null;
+      let lecturaActual = null;
+      let lecturaAnterior = null;
       if (job.incluirConsumo && r.facturas && r.facturas.length > 0) {
         const ultima = r.facturas.reduce((a, b) => (Number(b.numero) > Number(a.numero) ? b : a));
-        if (ultima.pdfUrl) consumoKwh = await consumoDeFactura(jar, ultima.pdfUrl);
+        if (ultima.pdfUrl) {
+          const pdf = await consumoDeFactura(jar, ultima.pdfUrl);
+          if (pdf) ({ consumoKwh, lecturaActual, lecturaAnterior } = pdf);
+        }
       }
       job.results.push({
         niu: item.niu,
         nombre: item.nombre,
         direccion: item.direccion,
         consumoKwh,
+        lecturaActual,
+        lecturaAnterior,
         ultimoPago: r.fechaPago || (r.empty ? 'Sin pagos registrados' : 'No disponible'),
         estadoPago: r.estadoPago || null,
         fechaRegistroPago: r.fechaRegistroPago || null,
@@ -554,6 +569,8 @@ app.post('/api/consulta', async (req, res) => {
     estadoPago: r.estadoPago || null,
     adeudado: r.adeudado,
     consumoKwh: r.consumoKwh,
+    lecturaActual: r.lecturaActual ?? null,
+    lecturaAnterior: r.lecturaAnterior ?? null,
     facturasPendientes: r.facturasPendientes,
   });});
 
